@@ -11,12 +11,17 @@ from psycopg.errors import QueryCanceled
 from pyramid.httpexceptions import HTTPBadRequest
 from sqlalchemy import func, select, text
 
+from warehouse.authnz import Permissions
+from warehouse.config import has_root_permission
+
 if TYPE_CHECKING:
     from collections.abc import Container, Iterable, Mapping, Sequence
     from typing import Any
 
     from pyramid.request import Request
     from sqlalchemy import Row, Select
+
+    from warehouse.accounts.models import User
 
 # Valid time periods for filtering
 ALLOWED_DAYS = (30, 60, 90)
@@ -39,6 +44,19 @@ def parse_days_param(request: Request, allowed: tuple[int, ...] = ALLOWED_DAYS) 
         return days if days in allowed else DEFAULT_DAYS
     except ValueError, TypeError:
         return DEFAULT_DAYS
+
+
+def can_freeze_users(request: Request, users: Iterable[User]) -> bool:
+    """
+    Whether the requester may freeze every account in ``users``.
+
+    Undoing a freeze takes AdminUsersWrite, so without it a superuser must not
+    be frozen: a lower admin role could otherwise lock out the staff who would
+    undo it.
+    """
+    if has_root_permission(request, Permissions.AdminUsersWrite):
+        return True
+    return not any(user.is_superuser for user in users)
 
 
 def estimate_row_count(request: Request, table_names: Iterable[str]) -> int:
@@ -64,8 +82,8 @@ def estimate_row_count(request: Request, table_names: Iterable[str]) -> int:
 
 
 def execute_bounded(
-    request: Request, stmt: Select[Any], *, timeout_ms: int
-) -> Sequence[Row[Any]]:
+    request: Request, stmt: Select[*tuple[Any, ...]], *, timeout_ms: int
+) -> Sequence[Row[*tuple[Any, ...]]]:
     """Run a query under a statement timeout, turning timeouts into a 400.
 
     A query the indexes cannot serve would otherwise scan until the
@@ -166,11 +184,11 @@ def parse_tabulator_params(
 
 def tabulator_page(
     request: Request,
-    rows: Sequence[Row[Any]],
+    rows: Sequence[Row[*tuple[Any, ...]]],
     params: TabulatorParams,
     *,
     table_names: Iterable[str],
-) -> tuple[Sequence[Row[Any]], dict[str, Any]]:
+) -> tuple[Sequence[Row[*tuple[Any, ...]]], dict[str, Any]]:
     """Split off the probe row and size the pagination controls.
 
     Expects `rows` to hold up to `size + 1` rows — the extra one is how a next

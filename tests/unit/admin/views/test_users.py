@@ -1,31 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import datetime
+import datetime as dt
 import json
 
 import freezegun
-import pretend
 import pytest
 
 from pyramid.httpexceptions import HTTPBadRequest, HTTPMovedPermanently, HTTPSeeOther
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import joinedload
 from webob.multidict import MultiDict, NoVars
 
-from warehouse.accounts.interfaces import IEmailBreachedService, IUserService
+from warehouse.accounts.interfaces import IEmailBreachedService
 from warehouse.accounts.models import (
     DisableReason,
     ProhibitedEmailDomain,
     RecoveryCode,
     WebAuthn,
 )
-from warehouse.admin.views import users as views
+from warehouse.accounts.services import NullEmailBreachedService
+from warehouse.admin.views import helpers, users as views
 from warehouse.constants import RateLimitPeriod
 from warehouse.events.tags import EventTag
 from warehouse.observations.models import ObservationKind
-from warehouse.organizations.models import OrganizationRoleType
-from warehouse.packaging.models import JournalEntry, Project
+from warehouse.organizations.models import (
+    OrganizationDeactivationReason,
+    OrganizationInvitation,
+    OrganizationRoleType,
+)
+from warehouse.packaging.models import JournalEntry, Project, RoleInvitation
 from warehouse.subscriptions.models import StripeSubscriptionStatus
+from warehouse.utils.gravatar import gravatar
 
 from ....common.db.accounts import (
     EmailFactory,
@@ -35,6 +40,7 @@ from ....common.db.accounts import (
 )
 from ....common.db.organizations import (
     OrganizationFactory,
+    OrganizationInvitationFactory,
     OrganizationRoleFactory,
     OrganizationStripeSubscriptionFactory,
 )
@@ -45,80 +51,173 @@ from ....common.db.packaging import (
     ReleaseFactory,
     ReleaseURLFactory,
     RoleFactory,
+    RoleInvitationFactory,
 )
 from ....common.db.subscriptions import StripeSubscriptionFactory
 
 
-class TestUserList:
-    def test_no_query(self, db_request):
+def _tabulator_params(*, page=None, filters=None):
+    """Build the query-string dict Tabulator sends in remote mode."""
+    params = {}
+    if page is not None:
+        params["page"] = str(page)
+    for i, (field, value) in enumerate((filters or {}).items()):
+        params[f"filter[{i}][field]"] = field
+        params[f"filter[{i}][type]"] = "like"
+        params[f"filter[{i}][value]"] = value
+    return params
+
+
+def _usernames(result):
+    return [row["username"] for row in result["data"]]
+
+
+class TestRenderUsersPayload:
+    @pytest.fixture(autouse=True)
+    def camo_url(self, route_request):
+        # gravatar() proxies avatars through camo, a request method the
+        # fixture does not carry.
+        route_request.camo_url = lambda url: url
+
+    def test_empty_database(self, route_request):
+        assert views._render_tabulator_payload(route_request) == {
+            "last_page": 1,
+            "total": 0,
+            "total_estimate": None,
+            "data": [],
+        }
+
+    def test_row_shape(self, route_request):
+        user = UserFactory.create(
+            username="dstufft",
+            is_superuser=True,
+            is_observer=True,
+            with_verified_primary_email=True,
+        )
+
+        result = views._render_tabulator_payload(route_request)
+
+        assert result["data"] == [
+            {
+                "username": "dstufft",
+                "name": user.name,
+                "email": user.email,
+                "avatar_url": gravatar(route_request, user.email, size=20),
+                "roles": "Admin, Observer",
+                "is_active": True,
+                "has_two_factor": True,
+                "is_frozen": False,
+                "date_joined": user.date_joined.isoformat(),
+                "detail_link": "/admin/users/dstufft/",
+            }
+        ]
+
+    def test_default_order_and_paging(self, route_request):
         users = sorted(UserFactory.create_batch(30), key=lambda u: u.username.lower())
-        result = views.user_list(db_request)
 
-        assert result == {"users": users[:25], "query": None}
+        first = views._render_tabulator_payload(route_request)
+        route_request.GET.update(_tabulator_params(page=2))
+        second = views._render_tabulator_payload(route_request)
 
-    def test_with_page(self, db_request):
-        users = sorted(UserFactory.create_batch(30), key=lambda u: u.username.lower())
-        db_request.GET["page"] = "2"
-        result = views.user_list(db_request)
+        assert first["last_page"] == 2
+        assert _usernames(first) == [u.username for u in users[:25]]
+        assert _usernames(second) == [u.username for u in users[25:]]
+        assert second["total"] == 30
 
-        assert result == {"users": users[25:], "query": None}
+    def test_username_filter_matches_anywhere_ignoring_case(self, route_request):
+        UserFactory.create(username="CamelCaseUser")
+        UserFactory.create(username="someone-else")
+        route_request.GET.update(_tabulator_params(filters={"username": "camelcase"}))
 
-    def test_with_invalid_page(self):
-        request = pretend.stub(params={"page": "not an integer"})
+        result = views._render_tabulator_payload(route_request)
+
+        assert _usernames(result) == ["CamelCaseUser"]
+
+    def test_exact_username_ranks_first(self, route_request):
+        for username in ("0jacob", "ajacob", "jacob", "jacobcoffee"):
+            UserFactory.create(username=username)
+        route_request.GET.update(_tabulator_params(filters={"username": "jacob"}))
+
+        result = views._render_tabulator_payload(route_request)
+
+        assert _usernames(result) == ["jacob", "0jacob", "ajacob", "jacobcoffee"]
+
+    def test_username_filter_treats_wildcards_literally(self, route_request):
+        UserFactory.create(username="percent")
+        route_request.GET.update(_tabulator_params(filters={"username": "per%"}))
+
+        result = views._render_tabulator_payload(route_request)
+
+        assert result["data"] == []
+
+    def test_email_filter_matches_any_address(self, route_request):
+        user = UserFactory.create(with_verified_primary_email=True)
+        EmailFactory.create(user=user, primary=False, email="second@python.org")
+        UserFactory.create(with_verified_primary_email=True)
+        route_request.GET.update(_tabulator_params(filters={"email": "@PYTHON.org"}))
+
+        result = views._render_tabulator_payload(route_request)
+
+        assert _usernames(result) == [user.username]
+
+    def test_boolean_filter(self, route_request):
+        frozen = UserFactory.create(is_frozen=True)
+        UserFactory.create()
+        route_request.GET.update(_tabulator_params(filters={"is_frozen": "true"}))
+
+        result = views._render_tabulator_payload(route_request)
+
+        assert _usernames(result) == [frozen.username]
+
+    def test_role_filter(self, route_request):
+        moderator = UserFactory.create(is_moderator=True)
+        UserFactory.create()
+        route_request.GET.update(_tabulator_params(filters={"role": "any"}))
+
+        result = views._render_tabulator_payload(route_request)
+
+        assert _usernames(result) == [moderator.username]
+
+    @pytest.mark.parametrize("filters", [{"is_active": "maybe"}, {"role": "admin"}])
+    def test_unknown_select_value_is_rejected(self, route_request, filters):
+        route_request.GET.update(_tabulator_params(filters=filters))
 
         with pytest.raises(HTTPBadRequest):
-            views.user_list(request)
+            views._render_tabulator_payload(route_request)
 
-    def test_basic_query(self, db_request):
-        users = sorted(UserFactory.create_batch(5), key=lambda u: u.username.lower())
-        db_request.GET["q"] = users[0].username
-        result = views.user_list(db_request)
-
-        assert result == {"users": [users[0]], "query": users[0].username}
-
-    def test_wildcard_query(self, db_request):
-        users = sorted(UserFactory.create_batch(5), key=lambda u: u.username.lower())
-        db_request.GET["q"] = users[0].username[:-1] + "%"
-        result = views.user_list(db_request)
-
-        assert result == {"users": [users[0]], "query": users[0].username[:-1] + "%"}
-
-    def test_email_query(self, db_request):
-        users = sorted(UserFactory.create_batch(5), key=lambda u: u.username.lower())
-        emails = [EmailFactory.create(user=u, primary=True) for u in users]
-        db_request.GET["q"] = "email:" + emails[0].email
-        result = views.user_list(db_request)
-
-        assert result == {"users": [users[0]], "query": "email:" + emails[0].email}
-
-    def test_id_query(self, db_request):
-        users = sorted(UserFactory.create_batch(5), key=lambda u: u.username.lower())
-        db_request.GET["q"] = "id:" + str(users[0].id)
-        result = views.user_list(db_request)
-
-        assert result == {"users": [users[0]], "query": "id:" + str(users[0].id)}
-
-    def test_or_query(self, db_request):
-        users = sorted(UserFactory.create_batch(5), key=lambda u: u.username.lower())
-        emails = [EmailFactory.create(user=u, primary=True) for u in users]
-        db_request.GET["q"] = " ".join(
-            [
-                users[0].username,
-                users[1].username[:-1] + "%",
-                "email:" + emails[2].email,
-                "email:" + emails[3].email[:-5] + "%",
-            ]
+    def test_username_filter_uses_trigram_index(self, db_request):
+        """
+        The trigram index only supports `text` operators, so a bare citext
+        ILIKE cannot use it.
+        """
+        params = helpers.parse_tabulator_params(
+            _tabulator_params(filters={"username": "dstufft"}),
+            sortable_fields=views._SORTABLE_FIELDS,
+            default_sort_field="username",
+            filter_fields=views._FILTER_BUILDERS,
         )
-        result = views.user_list(db_request)
+        statement = views._build_users_query(params).compile(
+            dialect=db_request.db.bind.dialect,
+            compile_kwargs={"literal_binds": True},
+        )
+        db_request.db.execute(text("SET LOCAL enable_seqscan = off"))
+        db_request.db.execute(text("SET LOCAL enable_indexscan = off"))
+        plan = db_request.db.execute(text(f"EXPLAIN {statement}")).scalars().all()
 
-        assert result == {"users": users[:4], "query": db_request.GET["q"]}
+        assert any("idx_users_username_trgm" in line for line in plan)
 
-    def test_ignores_invalid_query(self, db_request):
-        users = sorted(UserFactory.create_batch(5), key=lambda u: u.username.lower())
-        db_request.GET["q"] = "foobar:what"
-        result = views.user_list(db_request)
 
-        assert result == {"users": users, "query": "foobar:what"}
+class TestUserListViews:
+    def test_html_view_returns_empty_context(self, db_request):
+        assert views.user_list(db_request) == {}
+
+    def test_json_view_returns_payload(self, route_request):
+        assert views.user_list_json(route_request) == {
+            "last_page": 1,
+            "total": 0,
+            "total_estimate": None,
+            "data": [],
+        }
 
 
 class TestEmailForm:
@@ -134,7 +233,7 @@ class TestUserForm:
 
 
 class TestUserDetail:
-    def test_gets_user(self, db_request):
+    def test_gets_user(self, db_request, pyramid_services):
         email = EmailFactory.create(primary=True)
         user = UserFactory.create(emails=[email])
         project = ProjectFactory.create()
@@ -147,10 +246,9 @@ class TestUserDetail:
         db_request.matchdict["username"] = str(user.username)
         db_request.POST = NoVars()
 
-        breach_service = pretend.stub(get_email_breach_count=lambda count: 0)
-        db_request.find_service = lambda interface, **kwargs: {
-            IEmailBreachedService: breach_service,
-        }[interface]
+        pyramid_services.register_service(
+            NullEmailBreachedService(), IEmailBreachedService, None
+        )
 
         result = views.user_detail(user, db_request)
 
@@ -185,14 +283,17 @@ class TestUserDetail:
 
         assert result["sole_owned_organizations"] == [organization]
 
-    def test_updates_user(self, db_request):
+    def test_updates_user(self, db_request, mocker):
         user = UserFactory.create()
         db_request.matchdict["username"] = str(user.username)
         db_request.method = "POST"
         db_request.POST["name"] = "Jane Doe"
         db_request.POST = MultiDict(db_request.POST)
-        db_request.current_route_path = pretend.call_recorder(
-            lambda: f"/admin/users/{user.username}/"
+        mocker.patch.object(
+            db_request,
+            "current_route_path",
+            autospec=True,
+            return_value=f"/admin/users/{user.username}/",
         )
 
         resp = views.user_detail(user, db_request)
@@ -201,20 +302,21 @@ class TestUserDetail:
         assert resp.location == f"/admin/users/{user.username}/"
         assert user.name == "Jane Doe"
 
-    def test_user_detail_redirects_actual_name(self, db_request):
+    def test_user_detail_redirects_actual_name(self, db_request, mocker):
         user = UserFactory.create(username="wu-tang")
         db_request.matchdict["username"] = "Wu-Tang"
-        db_request.current_route_path = pretend.call_recorder(
-            lambda username: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request,
+            "current_route_path",
+            autospec=True,
+            return_value="/user/the-redirect/",
         )
 
         result = views.user_detail(user, db_request)
 
         assert isinstance(result, HTTPMovedPermanently)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.current_route_path.calls == [
-            pretend.call(username=user.username)
-        ]
+        db_request.current_route_path.assert_called_once_with(username=user.username)
 
 
 class TestUserExport:
@@ -228,7 +330,7 @@ class TestUserExport:
 
         # The filename names the artifact and its subject, and its timestamp
         # is the document's own generation instant.
-        timestamp = datetime.datetime.fromisoformat(document["generated_at"]).strftime(
+        timestamp = dt.datetime.fromisoformat(document["generated_at"]).strftime(
             "%Y%m%d%H%M%S"
         )
         assert db_request.response.content_disposition == (
@@ -317,7 +419,7 @@ class TestUserFiles:
 
 
 class TestUserEmailSubmit:
-    def test_updates_user_emails(self, db_request):
+    def test_updates_user_emails(self, db_request, mocker):
         email1 = EmailFactory.create(primary=True)
         email2 = EmailFactory.create(primary=False)
         user = UserFactory.create(emails=[email1, email2])
@@ -329,16 +431,18 @@ class TestUserEmailSubmit:
         # each entry back to the correct Email object.
         for i, email in enumerate(user.emails):
             db_request.POST[f"emails-{i}-email"] = email.email
-            db_request.POST[f"emails-{i}-primary"] = email is email2
+            if email is email2:
+                db_request.POST[f"emails-{i}-primary"] = "y"
 
         db_request.POST = MultiDict(db_request.POST)
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, username=None: f"/admin/users/{username}/"
+        mocker.patch.object(
+            db_request,
+            "route_path",
+            autospec=True,
+            side_effect=lambda route_name, username=None: f"/admin/users/{username}/",
         )
 
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
-        )
+        mocker.spy(db_request.session, "flash")
 
         resp = views.user_submit_email(user, db_request)
 
@@ -347,11 +451,11 @@ class TestUserEmailSubmit:
 
         assert isinstance(resp, HTTPSeeOther)
         assert resp.headers["Location"] == f"/admin/users/{user.username}/"
-        assert db_request.session.flash.calls == [
-            pretend.call(f"User '{user.username}': emails updated", queue="success")
-        ]
+        db_request.session.flash.assert_called_once_with(
+            f"User '{user.username}': emails updated", queue="success"
+        )
 
-    def test_updates_user_no_primary_email(self, db_request):
+    def test_updates_user_no_primary_email(self, db_request, mocker):
         email = EmailFactory.create(primary=True)
         user = UserFactory.create(emails=[email])
         db_request.matchdict["username"] = str(user.username)
@@ -361,25 +465,24 @@ class TestUserEmailSubmit:
         # No primary = checkbox unchecked
 
         db_request.POST = MultiDict(db_request.POST)
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, username=None: f"/admin/users/{username}/"
+        mocker.patch.object(
+            db_request,
+            "route_path",
+            autospec=True,
+            side_effect=lambda route_name, username=None: f"/admin/users/{username}/",
         )
 
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
-        )
+        mocker.spy(db_request.session, "flash")
 
         resp = views.user_submit_email(user, db_request)
 
         assert isinstance(resp, HTTPSeeOther)
         assert resp.headers["Location"] == f"/admin/users/{user.username}/"
-        assert db_request.session.flash.calls == [
-            pretend.call(
-                "emails: ['There must be exactly one primary email']", queue="error"
-            )
-        ]
+        db_request.session.flash.assert_called_once_with(
+            "emails: ['There must be exactly one primary email']", queue="error"
+        )
 
-    def test_updates_user_multiple_primary_emails(self, db_request):
+    def test_updates_user_multiple_primary_emails(self, db_request, mocker):
         email1 = EmailFactory.create(primary=True)
         email2 = EmailFactory.create(primary=True)
         user = UserFactory.create(emails=[email1, email2])
@@ -393,52 +496,54 @@ class TestUserEmailSubmit:
         # No primary = checkbox unchecked
 
         db_request.POST = MultiDict(db_request.POST)
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, username=None: f"/admin/users/{username}/"
+        mocker.patch.object(
+            db_request,
+            "route_path",
+            autospec=True,
+            side_effect=lambda route_name, username=None: f"/admin/users/{username}/",
         )
 
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
-        )
+        mocker.spy(db_request.session, "flash")
 
         resp = views.user_submit_email(user, db_request)
 
         assert isinstance(resp, HTTPSeeOther)
         assert resp.headers["Location"] == f"/admin/users/{user.username}/"
-        assert db_request.session.flash.calls == [
-            pretend.call(
-                "emails: ['There must be exactly one primary email']", queue="error"
-            )
-        ]
+        db_request.session.flash.assert_called_once_with(
+            "emails: ['There must be exactly one primary email']", queue="error"
+        )
 
-    def test_user_detail_redirects_actual_name(self, db_request):
+    def test_user_detail_redirects_actual_name(self, db_request, mocker):
         user = UserFactory.create(username="wu-tang")
         db_request.matchdict["username"] = "Wu-Tang"
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, username=None: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/user/the-redirect/"
         )
 
         result = views.user_submit_email(user, db_request)
 
         assert isinstance(result, HTTPMovedPermanently)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
 
 
 class TestUserAddEmail:
-    def test_add_primary_email(self, db_request):
+    def test_add_primary_email(self, db_request, mocker):
         old_email = EmailFactory.create(email="old@bar.com", primary=True)
         user = UserFactory.create(emails=[old_email])
         db_request.matchdict["username"] = str(user.username)
         db_request.method = "POST"
         db_request.POST["email"] = "foo@bar.com"
-        db_request.POST["primary"] = True
-        db_request.POST["verified"] = True
+        db_request.POST["primary"] = "y"
+        db_request.POST["verified"] = "y"
         db_request.POST = MultiDict(db_request.POST)
-        db_request.route_path = pretend.call_recorder(
-            lambda *a, **kw: f"/admin/users/{user.username}/"
+        mocker.patch.object(
+            db_request,
+            "route_path",
+            autospec=True,
+            return_value=f"/admin/users/{user.username}/",
         )
 
         resp = views.user_add_email(user, db_request)
@@ -455,17 +560,20 @@ class TestUserAddEmail:
         assert emails["foo@bar.com"].primary
         assert emails["foo@bar.com"].verified
 
-    def test_add_non_primary_email(self, db_request):
+    def test_add_non_primary_email(self, db_request, mocker):
         old_email = EmailFactory.create(email="old@bar.com", primary=True)
         user = UserFactory.create(emails=[old_email])
         db_request.matchdict["username"] = str(user.username)
         db_request.method = "POST"
         db_request.POST["email"] = "foo@bar.com"
         # No "primary" field
-        db_request.POST["verified"] = True
+        db_request.POST["verified"] = "y"
         db_request.POST = MultiDict(db_request.POST)
-        db_request.route_path = pretend.call_recorder(
-            lambda *a, **kw: f"/admin/users/{user.username}/"
+        mocker.patch.object(
+            db_request,
+            "route_path",
+            autospec=True,
+            return_value=f"/admin/users/{user.username}/",
         )
 
         resp = views.user_add_email(user, db_request)
@@ -481,16 +589,19 @@ class TestUserAddEmail:
         assert emails["old@bar.com"].primary
         assert not emails["foo@bar.com"].primary
 
-    def test_add_invalid(self, db_request):
+    def test_add_invalid(self, db_request, mocker):
         user = UserFactory.create(emails=[])
         db_request.matchdict["username"] = str(user.username)
         db_request.method = "POST"
         db_request.POST["email"] = ""
-        db_request.POST["primary"] = True
-        db_request.POST["verified"] = True
+        db_request.POST["primary"] = "y"
+        db_request.POST["verified"] = "y"
         db_request.POST = MultiDict(db_request.POST)
-        db_request.route_path = pretend.call_recorder(
-            lambda *a, **kw: f"/admin/users/{user.username}/"
+        mocker.patch.object(
+            db_request,
+            "route_path",
+            autospec=True,
+            return_value=f"/admin/users/{user.username}/",
         )
 
         resp = views.user_add_email(user, db_request)
@@ -501,24 +612,53 @@ class TestUserAddEmail:
         assert resp.location == f"/admin/users/{user.username}/"
         assert user.emails == []
 
-    def test_user_add_email_redirects_actual_name(self, db_request):
+    def test_add_email_already_exists(self, db_request, mocker):
+        old_email = EmailFactory.create(email="old@bar.com", primary=True)
+        user = UserFactory.create(emails=[old_email])
+        EmailFactory.create(email="foo@bar.com", user__username="other-user")
+        db_request.matchdict["username"] = str(user.username)
+        db_request.method = "POST"
+        db_request.POST["email"] = "foo@bar.com"
+        db_request.POST["primary"] = "y"
+        db_request.POST = MultiDict(db_request.POST)
+        mocker.patch.object(
+            db_request,
+            "route_path",
+            autospec=True,
+            return_value=f"/admin/users/{user.username}/",
+        )
+        mocker.spy(db_request.session, "flash")
+
+        resp = views.user_add_email(user, db_request)
+
+        assert resp.status_code == 303
+        assert resp.location == f"/admin/users/{user.username}/"
+        db_request.session.flash.assert_called_once_with(
+            "Email address 'foo@bar.com' is already associated with user 'other-user'",
+            queue="error",
+        )
+        assert user.emails == [old_email]
+        assert old_email.primary
+
+    def test_user_add_email_redirects_actual_name(self, db_request, mocker):
         user = UserFactory.create(username="wu-tang")
         db_request.matchdict["username"] = "Wu-Tang"
-        db_request.current_route_path = pretend.call_recorder(
-            lambda username: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request,
+            "current_route_path",
+            autospec=True,
+            return_value="/user/the-redirect/",
         )
 
         result = views.user_add_email(user, db_request)
 
         assert isinstance(result, HTTPMovedPermanently)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.current_route_path.calls == [
-            pretend.call(username=user.username)
-        ]
+        db_request.current_route_path.assert_called_once_with(username=user.username)
 
 
 class TestUserDelete:
-    def test_deletes_user(self, db_request, monkeypatch):
+    def test_deletes_user(self, db_request, mocker):
         user = UserFactory.create()
         project = ProjectFactory.create()
         another_project = ProjectFactory.create()
@@ -531,7 +671,9 @@ class TestUserDelete:
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda a: "/foobar")
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
+        )
         db_request.user = UserFactory.create()
 
         result = views.user_delete(user, db_request)
@@ -540,7 +682,7 @@ class TestUserDelete:
 
         assert not db_request.db.get(User, user.id)
         assert db_request.db.query(Project).all() == [another_project]
-        assert db_request.route_path.calls == [pretend.call("admin.user.list")]
+        db_request.route_path.assert_called_once_with("admin.user.list")
         assert result.status_code == 303
         assert result.location == "/foobar"
 
@@ -559,8 +701,33 @@ class TestUserDelete:
         )
         assert remove_journal.name == project.name
 
+    def test_deletes_user_with_invitations(self, db_request, mocker):
+        user = UserFactory.create()
+        user_id = user.id
+        UserFactory.create(username="deleted-user")
+        RoleInvitationFactory.create(user=user)
+        OrganizationInvitationFactory.create(user=user)
+
+        db_request.matchdict["username"] = str(user.username)
+        db_request.params = {"username": user.username}
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
+        )
+        db_request.user = UserFactory.create()
+
+        views.user_delete(user, db_request)
+        db_request.db.flush()
+
+        assert db_request.db.get(User, user_id) is None
+        assert db_request.db.scalars(select(RoleInvitation)).unique().all() == []
+        assert (
+            db_request.db.scalars(select(OrganizationInvitation)).unique().all() == []
+        )
+
+    @pytest.mark.parametrize("already_deactivated", [False, True])
+    @freezegun.freeze_time("2026-10-19 01:00:00")
     def test_deletes_user_deactivates_sole_owned_organizations(
-        self, db_request, mocker
+        self, db_request, mocker, already_deactivated
     ):
         user = UserFactory.create()
         UserFactory.create(username="deleted-user")
@@ -573,6 +740,11 @@ class TestUserDelete:
             user=user,
             role_name=OrganizationRoleType.Owner,
         )
+        previous_deactivation = dt.datetime(2026, 7, 1, tzinfo=dt.UTC)
+        if already_deactivated:
+            sole_owned.is_active = False
+            sole_owned.deactivated = previous_deactivation
+            sole_owned.deactivated_reason = OrganizationDeactivationReason.NoPaidSeat
 
         # Organization with another owner: must be left untouched.
         co_owned = OrganizationFactory.create(is_active=True)
@@ -600,6 +772,28 @@ class TestUserDelete:
         assert EventTag.Organization.OrganizationRoleRemove.value in [
             event.tag for event in sole_owned.events
         ]
+        deactivation_events = sole_owned.events.filter_by(
+            tag=EventTag.Organization.OrganizationDeactivate
+        ).all()
+        if already_deactivated:
+            assert sole_owned.deactivated == previous_deactivation
+            assert (
+                sole_owned.deactivated_reason
+                == OrganizationDeactivationReason.NoPaidSeat
+            )
+            assert deactivation_events == []
+        else:
+            assert sole_owned.deactivated == dt.datetime(2026, 10, 19, 1, tzinfo=dt.UTC)
+            assert (
+                sole_owned.deactivated_reason
+                == OrganizationDeactivationReason.OwnerRemoved
+            )
+            [event] = deactivation_events
+            assert event.additional == {
+                "organization_name": sole_owned.name,
+                "reason": OrganizationDeactivationReason.OwnerRemoved.value,
+                "deactivated_by_user_id": str(db_request.user.id),
+            }
 
     def test_deletes_user_cancels_subscriptions_for_sole_owned_organizations(
         self, db_request, billing_service, mocker
@@ -640,15 +834,21 @@ class TestUserDelete:
 
         cancel_subscription.assert_called_once_with(subscription.subscription_id)
         assert organization.is_active is False
+        assert (
+            organization.deactivated_reason
+            == OrganizationDeactivationReason.OwnerRemoved
+        )
 
-    def test_deletes_user_bad_confirm(self, db_request, monkeypatch):
+    def test_deletes_user_bad_confirm(self, db_request, mocker):
         user = UserFactory.create()
         project = ProjectFactory.create()
         RoleFactory(project=project, user=user, role_name="Owner")
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": "wrong"}
-        db_request.route_path = pretend.call_recorder(lambda a, **k: "/foobar")
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
+        )
 
         result = views.user_delete(user, db_request)
 
@@ -656,37 +856,40 @@ class TestUserDelete:
 
         assert db_request.db.get(User, user.id)
         assert db_request.db.query(Project).all() == [project]
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert result.status_code == 303
         assert result.location == "/foobar"
 
-    def test_user_delete_redirects_actual_name(self, db_request):
+    def test_user_delete_redirects_actual_name(self, db_request, mocker):
         user = UserFactory.create(username="wu-tang")
         db_request.matchdict["username"] = "Wu-Tang"
-        db_request.current_route_path = pretend.call_recorder(
-            lambda username: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request,
+            "current_route_path",
+            autospec=True,
+            return_value="/user/the-redirect/",
         )
 
         result = views.user_delete(user, db_request)
 
         assert isinstance(result, HTTPMovedPermanently)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.current_route_path.calls == [
-            pretend.call(username=user.username)
-        ]
+        db_request.current_route_path.assert_called_once_with(username=user.username)
 
 
 class TestUserFreeze:
-    def test_freezes_user(self, db_request, monkeypatch):
+    def test_freezes_user(self, db_request, mocker):
         user = UserFactory.create()
         verified_email = EmailFactory.create(user=user, verified=True, primary=True)
         EmailFactory.create(user=user, verified=False, primary=False)
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda a: "/foobar")
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
+        )
         db_request.user = UserFactory.create()
 
         result = views.user_freeze(user, db_request)
@@ -697,7 +900,7 @@ class TestUserFreeze:
         prohibition = db_request.db.query(ProhibitedEmailDomain).one()
         assert prohibition.domain == verified_email.domain
 
-        assert db_request.route_path.calls == [pretend.call("admin.user.list")]
+        db_request.route_path.assert_called_once_with("admin.user.list")
         assert result.status_code == 303
         assert result.location == "/foobar"
 
@@ -775,13 +978,15 @@ class TestUserFreeze:
         )
         assert result.status_code == 303
 
-    def test_freezes_user_bad_confirm(self, db_request, monkeypatch):
+    def test_freezes_user_bad_confirm(self, db_request, mocker):
         user = UserFactory.create(is_frozen=False)
         EmailFactory.create(user=user, verified=True, primary=True)
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": "wrong"}
-        db_request.route_path = pretend.call_recorder(lambda a, **k: "/foobar")
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
+        )
 
         result = views.user_freeze(user, db_request)
 
@@ -789,26 +994,27 @@ class TestUserFreeze:
 
         assert not db_request.db.get(User, user.id).is_frozen
         assert not db_request.db.query(ProhibitedEmailDomain).all()
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert result.status_code == 303
         assert result.location == "/foobar"
 
-    def test_user_freeze_redirects_actual_name(self, db_request):
+    def test_user_freeze_redirects_actual_name(self, db_request, mocker):
         user = UserFactory.create(username="wu-tang")
         db_request.matchdict["username"] = "Wu-Tang"
-        db_request.current_route_path = pretend.call_recorder(
-            lambda username: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request,
+            "current_route_path",
+            autospec=True,
+            return_value="/user/the-redirect/",
         )
 
         result = views.user_freeze(user, db_request)
 
         assert isinstance(result, HTTPMovedPermanently)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.current_route_path.calls == [
-            pretend.call(username=user.username)
-        ]
+        db_request.current_route_path.assert_called_once_with(username=user.username)
 
 
 class TestUserSetProjectCreateRatelimit:
@@ -903,80 +1109,74 @@ class TestUserSetProjectCreateRatelimit:
 
 
 class TestUserResetPassword:
-    def test_resets_password(self, db_request, monkeypatch):
+    def test_resets_password(self, db_request, user_service, mocker):
         user = UserFactory.create()
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.user = UserFactory.create()
-        service = pretend.stub(
-            find_userid=pretend.call_recorder(lambda username: user.username),
-            disable_password=pretend.call_recorder(
-                lambda userid, request, reason: None
-            ),
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
-        db_request.find_service = pretend.call_recorder(lambda iface, context: service)
+        db_request.user = UserFactory.create()
+        mocker.spy(user_service, "disable_password")
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
-        monkeypatch.setattr(views, "send_password_reset_by_admin_email", send_email)
+        send_email = mocker.patch.object(
+            views, "send_password_reset_by_admin_email", autospec=True
+        )
 
         result = views.user_reset_password(user, db_request)
 
-        assert db_request.find_service.calls == [
-            pretend.call(IUserService, context=None)
-        ]
-        assert send_email.calls == [pretend.call(db_request, user)]
-        assert service.disable_password.calls == [
-            pretend.call(user.id, db_request, reason=DisableReason.AdminInitiated)
-        ]
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        send_email.assert_called_once_with(db_request, user)
+        user_service.disable_password.assert_called_once_with(
+            user.id, db_request, reason=DisableReason.AdminInitiated
+        )
+        assert user.disabled_for == DisableReason.AdminInitiated
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert result.status_code == 303
         assert result.location == "/foobar"
 
-    def test_resets_password_bad_confirm(self, db_request, monkeypatch):
+    def test_resets_password_bad_confirm(self, db_request, user_service, mocker):
         user = UserFactory.create()
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": "wrong"}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.user = UserFactory.create()
-        service = pretend.stub(
-            find_userid=pretend.call_recorder(lambda username: user.username),
-            disable_password=pretend.call_recorder(lambda userid, reason: None),
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
-        db_request.find_service = pretend.call_recorder(lambda iface, context: service)
+        db_request.user = UserFactory.create()
+        mocker.spy(user_service, "disable_password")
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
-        monkeypatch.setattr(views, "send_password_reset_by_admin_email", send_email)
+        send_email = mocker.patch.object(
+            views, "send_password_reset_by_admin_email", autospec=True
+        )
 
         result = views.user_reset_password(user, db_request)
 
-        assert db_request.find_service.calls == []
-        assert send_email.calls == []
-        assert service.disable_password.calls == []
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        send_email.assert_not_called()
+        user_service.disable_password.assert_not_called()
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert result.status_code == 303
         assert result.location == "/foobar"
 
-    def test_user_reset_password_redirects_actual_name(self, db_request):
+    def test_user_reset_password_redirects_actual_name(self, db_request, mocker):
         user = UserFactory.create(username="wu-tang")
         db_request.matchdict["username"] = "Wu-Tang"
-        db_request.current_route_path = pretend.call_recorder(
-            lambda username: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request,
+            "current_route_path",
+            autospec=True,
+            return_value="/user/the-redirect/",
         )
 
         result = views.user_reset_password(user, db_request)
 
         assert isinstance(result, HTTPMovedPermanently)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.current_route_path.calls == [
-            pretend.call(username=user.username)
-        ]
+        db_request.current_route_path.assert_called_once_with(username=user.username)
 
 
 class TestUserRecoverAccountInitiate:
@@ -1202,9 +1402,9 @@ class TestUserRecoverAccountInitiate:
             False,
         ]
 
-    def test_user_recover_account_initiate_only_one(self, db_request):
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, **kwargs: "/user/the-redirect/"
+    def test_user_recover_account_initiate_only_one(self, db_request, mocker):
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/user/the-redirect/"
         )
         admin_user = UserFactory.create()
         user = UserFactory.create(
@@ -1231,11 +1431,13 @@ class TestUserRecoverAccountInitiate:
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
 
-    def test_user_recover_account_initiate_submit(self, db_request, monkeypatch):
+    def test_user_recover_account_initiate_submit(
+        self, db_request, monkeypatch, mocker
+    ):
         admin_user = UserFactory.create()
         user = UserFactory.create(
             totp_secret=b"aaaaabbbbbcccccddddd",
@@ -1258,8 +1460,9 @@ class TestUserRecoverAccountInitiate:
             name="Source Code", release=release, url="http://example.com/source0"
         )
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
-        monkeypatch.setattr(views, "send_account_recovery_initiated_email", send_email)
+        send_email = mocker.patch.object(
+            views, "send_account_recovery_initiated_email", autospec=True
+        )
         monkeypatch.setattr(views, "token_urlsafe", lambda: "deadbeef")
 
         db_request.method = "POST"
@@ -1268,28 +1471,26 @@ class TestUserRecoverAccountInitiate:
         db_request.POST["support_issue_link"] = (
             "https://github.com/pypi/support/issues/666"
         )
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, **kwargs: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/user/the-redirect/"
         )
 
-        now = datetime.datetime.now(datetime.UTC)
+        now = dt.datetime.now(dt.UTC)
         with freezegun.freeze_time(now):
             result = views.user_recover_account_initiate(user, db_request)
 
-        assert send_email.calls == [
-            pretend.call(
-                db_request,
-                (user, None),
-                project_name=project.name,
-                support_issue_link="https://github.com/pypi/support/issues/666",
-                token="deadbeef",
-            )
-        ]
+        send_email.assert_called_once_with(
+            db_request,
+            (user, None),
+            project_name=project.name,
+            support_issue_link="https://github.com/pypi/support/issues/666",
+            token="deadbeef",
+        )
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert len(user.active_account_recoveries) == 1
         account_recovery = user.active_account_recoveries[0]
         assert account_recovery.payload == {
@@ -1307,7 +1508,7 @@ class TestUserRecoverAccountInitiate:
         assert account_recovery.additional == {"status": "initiated"}
 
     def test_user_recover_account_initiate_no_urls_submit(
-        self, db_request, monkeypatch
+        self, db_request, monkeypatch, mocker
     ):
         admin_user = UserFactory.create()
         user = UserFactory.create(
@@ -1328,8 +1529,9 @@ class TestUserRecoverAccountInitiate:
             name="telnet", release=release, url="telnet://192.0.2.16:80/"
         )
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
-        monkeypatch.setattr(views, "send_account_recovery_initiated_email", send_email)
+        send_email = mocker.patch.object(
+            views, "send_account_recovery_initiated_email", autospec=True
+        )
         monkeypatch.setattr(views, "token_urlsafe", lambda: "deadbeef")
 
         db_request.method = "POST"
@@ -1338,28 +1540,26 @@ class TestUserRecoverAccountInitiate:
         db_request.POST["support_issue_link"] = (
             "https://github.com/pypi/support/issues/666"
         )
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, **kwargs: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/user/the-redirect/"
         )
 
-        now = datetime.datetime.now(datetime.UTC)
+        now = dt.datetime.now(dt.UTC)
         with freezegun.freeze_time(now):
             result = views.user_recover_account_initiate(user, db_request)
 
-        assert send_email.calls == [
-            pretend.call(
-                db_request,
-                (user, None),
-                project_name="",
-                support_issue_link="https://github.com/pypi/support/issues/666",
-                token="deadbeef",
-            )
-        ]
+        send_email.assert_called_once_with(
+            db_request,
+            (user, None),
+            project_name="",
+            support_issue_link="https://github.com/pypi/support/issues/666",
+            token="deadbeef",
+        )
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert len(user.active_account_recoveries) == 1
         account_recovery = user.active_account_recoveries[0]
         assert account_recovery.payload == {
@@ -1375,7 +1575,7 @@ class TestUserRecoverAccountInitiate:
 
     @pytest.mark.usefixtures("no_email_deliverability_check")
     def test_user_recover_account_initiate_override_email(
-        self, db_request, monkeypatch
+        self, db_request, monkeypatch, mocker
     ):
         admin_user = UserFactory.create()
         user = UserFactory.create(
@@ -1396,8 +1596,9 @@ class TestUserRecoverAccountInitiate:
             name="telnet", release=release, url="telnet://192.0.2.16:80/"
         )
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
-        monkeypatch.setattr(views, "send_account_recovery_initiated_email", send_email)
+        send_email = mocker.patch.object(
+            views, "send_account_recovery_initiated_email", autospec=True
+        )
         monkeypatch.setattr(views, "token_urlsafe", lambda: "deadbeef")
 
         db_request.method = "POST"
@@ -1407,31 +1608,29 @@ class TestUserRecoverAccountInitiate:
             "https://github.com/pypi/support/issues/666"
         )
         db_request.POST["override_to_email"] = "foo@example.com"
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, **kwargs: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/user/the-redirect/"
         )
 
-        now = datetime.datetime.now(datetime.UTC)
+        now = dt.datetime.now(dt.UTC)
         with freezegun.freeze_time(now):
             result = views.user_recover_account_initiate(user, db_request)
 
         _email = next(e for e in user.emails if e.email == "foo@example.com")
         assert _email.verified is False
 
-        assert send_email.calls == [
-            pretend.call(
-                db_request,
-                (user, _email),
-                project_name="",
-                support_issue_link="https://github.com/pypi/support/issues/666",
-                token="deadbeef",
-            )
-        ]
+        send_email.assert_called_once_with(
+            db_request,
+            (user, _email),
+            project_name="",
+            support_issue_link="https://github.com/pypi/support/issues/666",
+            token="deadbeef",
+        )
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert len(user.active_account_recoveries) == 1
         account_recovery = user.active_account_recoveries[0]
         assert account_recovery.payload == {
@@ -1447,7 +1646,7 @@ class TestUserRecoverAccountInitiate:
 
     @pytest.mark.usefixtures("no_email_deliverability_check")
     def test_user_recover_account_initiate_override_email_exists(
-        self, db_request, monkeypatch
+        self, db_request, monkeypatch, mocker
     ):
         admin_user = UserFactory.create()
         user = UserFactory.create(
@@ -1471,8 +1670,9 @@ class TestUserRecoverAccountInitiate:
             name="telnet", release=release, url="telnet://192.0.2.16:80/"
         )
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
-        monkeypatch.setattr(views, "send_account_recovery_initiated_email", send_email)
+        send_email = mocker.patch.object(
+            views, "send_account_recovery_initiated_email", autospec=True
+        )
         monkeypatch.setattr(views, "token_urlsafe", lambda: "deadbeef")
 
         db_request.method = "POST"
@@ -1482,31 +1682,29 @@ class TestUserRecoverAccountInitiate:
             "https://github.com/pypi/support/issues/666"
         )
         db_request.POST["override_to_email"] = "foo@example.com"
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, **kwargs: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/user/the-redirect/"
         )
 
-        now = datetime.datetime.now(datetime.UTC)
+        now = dt.datetime.now(dt.UTC)
         with freezegun.freeze_time(now):
             result = views.user_recover_account_initiate(user, db_request)
 
         _email = next(e for e in user.emails if e.email == "foo@example.com")
         assert _email.verified is False
 
-        assert send_email.calls == [
-            pretend.call(
-                db_request,
-                (user, _email),
-                project_name="",
-                support_issue_link="https://github.com/pypi/support/issues/666",
-                token="deadbeef",
-            )
-        ]
+        send_email.assert_called_once_with(
+            db_request,
+            (user, _email),
+            project_name="",
+            support_issue_link="https://github.com/pypi/support/issues/666",
+            token="deadbeef",
+        )
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert len(user.active_account_recoveries) == 1
         account_recovery = user.active_account_recoveries[0]
         assert account_recovery.payload == {
@@ -1522,7 +1720,7 @@ class TestUserRecoverAccountInitiate:
 
     @pytest.mark.usefixtures("no_email_deliverability_check")
     def test_user_recover_account_initiate_override_email_exists_wrong_user(
-        self, db_request, monkeypatch
+        self, db_request, monkeypatch, mocker
     ):
         admin_user = UserFactory.create()
         user = UserFactory.create(
@@ -1547,8 +1745,9 @@ class TestUserRecoverAccountInitiate:
             name="telnet", release=release, url="telnet://192.0.2.16:80/"
         )
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
-        monkeypatch.setattr(views, "send_account_recovery_initiated_email", send_email)
+        send_email = mocker.patch.object(
+            views, "send_account_recovery_initiated_email", autospec=True
+        )
         monkeypatch.setattr(views, "token_urlsafe", lambda: "deadbeef")
 
         db_request.method = "POST"
@@ -1558,27 +1757,27 @@ class TestUserRecoverAccountInitiate:
             "https://github.com/pypi/support/issues/666"
         )
         db_request.POST["override_to_email"] = "foo@example.com"
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, **kwargs: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/user/the-redirect/"
         )
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
-        )
+        mocker.spy(db_request.session, "flash")
 
         result = views.user_recover_account_initiate(user, db_request)
 
-        assert send_email.calls == []
+        send_email.assert_not_called()
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.account_recovery.initiate", username=user.username)
-        ]
-        assert db_request.session.flash.calls == [
-            pretend.call("Email address already associated with a user", queue="error")
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.account_recovery.initiate", username=user.username
+        )
+        db_request.session.flash.assert_called_once_with(
+            "Email address already associated with a user", queue="error"
+        )
         assert len(user.active_account_recoveries) == 0
 
-    def test_user_recover_account_initiate_invalid_email_format(self, db_request):
+    def test_user_recover_account_initiate_invalid_email_format(
+        self, db_request, mocker
+    ):
         user = UserFactory.create()
         db_request.method = "POST"
         db_request.user = UserFactory.create()
@@ -1587,23 +1786,21 @@ class TestUserRecoverAccountInitiate:
             "https://github.com/pypi/support/issues/1"
         )
         db_request.POST["override_to_email"] = "invalid-email"
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, **kwargs: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/user/the-redirect/"
         )
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
-        )
+        mocker.spy(db_request.session, "flash")
 
         result = views.user_recover_account_initiate(user, db_request)
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.session.flash.calls == [
-            pretend.call("Invalid or undeliverable email address", queue="error")
-        ]
+        db_request.session.flash.assert_called_once_with(
+            "Invalid or undeliverable email address", queue="error"
+        )
 
     def test_user_recover_account_initiate_no_support_issue_link_submit(
-        self, db_request
+        self, db_request, mocker
     ):
         admin_user = UserFactory.create()
         user = UserFactory.create(
@@ -1624,34 +1821,34 @@ class TestUserRecoverAccountInitiate:
             name="telnet", release=release, url="telnet://192.0.2.16:80/"
         )
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
+        send_email = mocker.patch.object(
+            views, "send_account_recovery_initiated_email", autospec=True
+        )
 
         db_request.method = "POST"
         db_request.user = admin_user
         db_request.POST["project_name"] = ""
         db_request.POST["support_issue_link"] = ""
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, **kwargs: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/user/the-redirect/"
         )
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
-        )
+        mocker.spy(db_request.session, "flash")
 
         result = views.user_recover_account_initiate(user, db_request)
 
-        assert send_email.calls == []
+        send_email.assert_not_called()
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.account_recovery.initiate", username=user.username)
-        ]
-        assert db_request.session.flash.calls == [
-            pretend.call("Provide a link to the pypi/support issue", queue="error")
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.account_recovery.initiate", username=user.username
+        )
+        db_request.session.flash.assert_called_once_with(
+            "Provide a link to the pypi/support issue", queue="error"
+        )
         assert len(user.active_account_recoveries) == 0
 
     def test_user_recover_account_initiate_invalid_support_issue_link_submit(
-        self, db_request
+        self, db_request, mocker
     ):
         admin_user = UserFactory.create()
         user = UserFactory.create(
@@ -1672,7 +1869,9 @@ class TestUserRecoverAccountInitiate:
             name="telnet", release=release, url="telnet://192.0.2.16:80/"
         )
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
+        send_email = mocker.patch.object(
+            views, "send_account_recovery_initiated_email", autospec=True
+        )
 
         db_request.method = "POST"
         db_request.user = admin_user
@@ -1680,28 +1879,26 @@ class TestUserRecoverAccountInitiate:
         db_request.POST["support_issue_link"] = (
             "https://github.com/pypi/warehouse/issues/420"
         )
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, **kwargs: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/user/the-redirect/"
         )
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
-        )
+        mocker.spy(db_request.session, "flash")
 
         result = views.user_recover_account_initiate(user, db_request)
 
-        assert send_email.calls == []
+        send_email.assert_not_called()
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.account_recovery.initiate", username=user.username)
-        ]
-        assert db_request.session.flash.calls == [
-            pretend.call("The pypi/support issue link is invalid", queue="error")
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.account_recovery.initiate", username=user.username
+        )
+        db_request.session.flash.assert_called_once_with(
+            "The pypi/support issue link is invalid", queue="error"
+        )
         assert len(user.active_account_recoveries) == 0
 
     def test_recover_account_initiate_invalid_project_name_with_available_urls_submit(
-        self, db_request
+        self, db_request, mocker
     ):
         admin_user = UserFactory.create()
         user = UserFactory.create(
@@ -1722,7 +1919,9 @@ class TestUserRecoverAccountInitiate:
             name="Homepage", release=release, url="https://example.com/home"
         )
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
+        send_email = mocker.patch.object(
+            views, "send_account_recovery_initiated_email", autospec=True
+        )
 
         db_request.method = "POST"
         db_request.user = admin_user
@@ -1730,30 +1929,28 @@ class TestUserRecoverAccountInitiate:
         db_request.POST["support_issue_link"] = (
             "https://github.com/pypi/support/issues/420"
         )
-        db_request.route_path = pretend.call_recorder(
-            lambda route_name, **kwargs: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/user/the-redirect/"
         )
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
-        )
+        mocker.spy(db_request.session, "flash")
 
         result = views.user_recover_account_initiate(user, db_request)
 
-        assert send_email.calls == []
+        send_email.assert_not_called()
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.account_recovery.initiate", username=user.username)
-        ]
-        assert db_request.session.flash.calls == [
-            pretend.call("Select a project for verification", queue="error")
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.account_recovery.initiate", username=user.username
+        )
+        db_request.session.flash.assert_called_once_with(
+            "Select a project for verification", queue="error"
+        )
         assert len(user.active_account_recoveries) == 0
 
 
 class TestUserRecoverAccountCancel:
     def test_user_recover_account_cancel_cancels_active_account_recoveries(
-        self, db_request, monkeypatch
+        self, db_request, user_service, mocker
     ):
         admin_user = UserFactory.create()
         user = UserFactory.create(
@@ -1792,12 +1989,13 @@ class TestUserRecoverAccountCancel:
         db_request.method = "POST"
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
+        )
         db_request.user = user
-        service = pretend.stub()
-        db_request.find_service = pretend.call_recorder(lambda iface, context: service)
+        mocker.spy(user_service, "disable_password")
 
-        now = datetime.datetime.now(datetime.UTC)
+        now = dt.datetime.now(dt.UTC)
         with freezegun.freeze_time(now):
             result = views.user_recover_account_cancel(user, db_request)
 
@@ -1805,20 +2003,20 @@ class TestUserRecoverAccountCancel:
         assert len(user.webauthn) == 1
         assert len(user.recovery_codes.all()) == 1
 
-        assert db_request.find_service.calls == []
+        user_service.disable_password.assert_not_called()
         assert account_recovery0.additional["status"] == "cancelled"
         assert account_recovery0.payload["cancelled"] == str(now)
         assert account_recovery1.additional["status"] == "cancelled"
         assert account_recovery1.payload["cancelled"] == str(now)
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert result.status_code == 303
         assert result.location == "/foobar"
 
 
 class TestUserRecoverAccountComplete:
-    def test_user_recover_account_complete(self, db_request, monkeypatch):
+    def test_user_recover_account_complete(self, db_request, user_service, mocker):
         user = UserFactory.create(
             totp_secret=b"aaaaabbbbbcccccddddd",
             webauthn=[
@@ -1837,39 +2035,34 @@ class TestUserRecoverAccountComplete:
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.user = user
-        service = pretend.stub(
-            find_userid=pretend.call_recorder(lambda username: user.username),
-            disable_password=pretend.call_recorder(
-                lambda userid, request, reason: None
-            ),
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
-        db_request.find_service = pretend.call_recorder(lambda iface, context: service)
+        db_request.user = user
+        mocker.spy(user_service, "disable_password")
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
-        monkeypatch.setattr(views, "send_password_reset_by_admin_email", send_email)
+        send_email = mocker.patch.object(
+            views, "send_password_reset_by_admin_email", autospec=True
+        )
 
         result = views.user_recover_account_complete(user, db_request)
 
         assert user.totp_secret is None
         assert len(user.webauthn) == 0
         assert len(user.recovery_codes.all()) == 0
-        assert db_request.find_service.calls == [
-            pretend.call(IUserService, context=None)
-        ]
-        assert send_email.calls == [pretend.call(db_request, user)]
-        assert service.disable_password.calls == [
-            pretend.call(user.id, db_request, reason=DisableReason.AdminInitiated)
-        ]
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        send_email.assert_called_once_with(db_request, user)
+        user_service.disable_password.assert_called_once_with(
+            user.id, db_request, reason=DisableReason.AdminInitiated
+        )
+        assert user.disabled_for == DisableReason.AdminInitiated
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert result.status_code == 303
         assert result.location == "/foobar"
 
     def test_user_recover_account_complete_completes_active_account_recoveries(
-        self, db_request, monkeypatch
+        self, db_request, user_service, mocker
     ):
         admin_user = UserFactory.create()
         user = UserFactory.create(
@@ -1907,87 +2100,85 @@ class TestUserRecoverAccountComplete:
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.user = user
-        service = pretend.stub(
-            find_userid=pretend.call_recorder(lambda username: user.username),
-            disable_password=pretend.call_recorder(
-                lambda userid, request, reason: None
-            ),
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
-        db_request.find_service = pretend.call_recorder(lambda iface, context: service)
+        db_request.user = user
+        mocker.spy(user_service, "disable_password")
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
-        monkeypatch.setattr(views, "send_password_reset_by_admin_email", send_email)
+        send_email = mocker.patch.object(
+            views, "send_password_reset_by_admin_email", autospec=True
+        )
 
-        now = datetime.datetime.now(datetime.UTC)
+        now = dt.datetime.now(dt.UTC)
         with freezegun.freeze_time(now):
             result = views.user_recover_account_complete(user, db_request)
 
         assert user.totp_secret is None
         assert len(user.webauthn) == 0
         assert len(user.recovery_codes.all()) == 0
-        assert db_request.find_service.calls == [
-            pretend.call(IUserService, context=None)
-        ]
         assert account_recovery0.additional["status"] == "completed"
         assert account_recovery0.payload["completed"] == str(now)
         assert account_recovery1.additional["status"] == "completed"
         assert account_recovery1.payload["completed"] == str(now)
-        assert send_email.calls == [pretend.call(db_request, user)]
-        assert service.disable_password.calls == [
-            pretend.call(user.id, db_request, reason=DisableReason.AdminInitiated)
-        ]
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        send_email.assert_called_once_with(db_request, user)
+        user_service.disable_password.assert_called_once_with(
+            user.id, db_request, reason=DisableReason.AdminInitiated
+        )
+        assert user.disabled_for == DisableReason.AdminInitiated
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert result.status_code == 303
         assert result.location == "/foobar"
 
-    def test_user_recover_account_complete_bad_confirm(self, db_request, monkeypatch):
+    def test_user_recover_account_complete_bad_confirm(
+        self, db_request, user_service, mocker
+    ):
         user = UserFactory.create()
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": "wrong"}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.user = UserFactory.create()
-        service = pretend.stub(
-            find_userid=pretend.call_recorder(lambda username: user.username),
-            disable_password=pretend.call_recorder(lambda userid, reason: None),
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
-        db_request.find_service = pretend.call_recorder(lambda iface, context: service)
+        db_request.user = UserFactory.create()
+        mocker.spy(user_service, "disable_password")
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
-        monkeypatch.setattr(views, "send_password_reset_by_admin_email", send_email)
+        send_email = mocker.patch.object(
+            views, "send_password_reset_by_admin_email", autospec=True
+        )
 
         result = views.user_recover_account_complete(user, db_request)
 
-        assert db_request.find_service.calls == []
-        assert send_email.calls == []
-        assert service.disable_password.calls == []
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        send_email.assert_not_called()
+        user_service.disable_password.assert_not_called()
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert result.status_code == 303
         assert result.location == "/foobar"
 
-    def test_user_recover_account_complete_redirects_actual_name(self, db_request):
+    def test_user_recover_account_complete_redirects_actual_name(
+        self, db_request, mocker
+    ):
         user = UserFactory.create(username="wu-tang")
         db_request.matchdict["username"] = "Wu-Tang"
-        db_request.current_route_path = pretend.call_recorder(
-            lambda username: "/user/the-redirect/"
+        mocker.patch.object(
+            db_request,
+            "current_route_path",
+            autospec=True,
+            return_value="/user/the-redirect/",
         )
 
         result = views.user_recover_account_complete(user, db_request)
 
         assert isinstance(result, HTTPMovedPermanently)
         assert result.headers["Location"] == "/user/the-redirect/"
-        assert db_request.current_route_path.calls == [
-            pretend.call(username=user.username)
-        ]
+        db_request.current_route_path.assert_called_once_with(username=user.username)
 
     def test_user_recover_account_complete_with_override_email_sets_as_primary(
-        self, db_request, monkeypatch
+        self, db_request, user_service, mocker
     ):
         user = UserFactory.create(with_verified_primary_email=True)
         existing_primary_email = user.primary_email
@@ -2017,18 +2208,13 @@ class TestUserRecoverAccountComplete:
         db_request.method = "POST"
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.user = user
-        service = pretend.stub(
-            find_userid=pretend.call_recorder(lambda username: user.username),
-            disable_password=pretend.call_recorder(
-                lambda userid, request, reason: None
-            ),
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
-        db_request.find_service = pretend.call_recorder(lambda iface, context: service)
+        db_request.user = user
+        mocker.spy(user_service, "disable_password")
 
-        send_email = pretend.call_recorder(lambda *a, **kw: None)
-        monkeypatch.setattr(views, "send_password_reset_by_admin_email", send_email)
+        mocker.patch.object(views, "send_password_reset_by_admin_email", autospec=True)
 
         result = views.user_recover_account_complete(user, db_request)
 
@@ -2041,126 +2227,122 @@ class TestUserRecoverAccountComplete:
 
 
 class TestUserBurnRecoveryCodes:
-    def test_burns_recovery_codes(self, db_request, monkeypatch, user_service):
+    def test_burns_recovery_codes(self, db_request, user_service, mocker):
         user = UserFactory.create()
         codes = user_service.generate_recovery_codes(user.id)
-        user_service._check_ratelimits = pretend.call_recorder(
-            user_service._check_ratelimits
-        )
+        mocker.spy(user_service, "_check_ratelimits")
 
         # Burn one code in advance
-        user.recovery_codes[0].burned = datetime.datetime.now(datetime.UTC)
+        user.recovery_codes[0].burned = dt.datetime.now(dt.UTC)
 
         # Provide all the codes, plus one invalid code
         db_request.POST["to_burn"] = "\n".join(codes) + "\ninvalid"
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
 
         assert any(not code.burned for code in user.recovery_codes)
 
         result = views.user_burn_recovery_codes(user, db_request)
 
         assert all(code.burned for code in user.recovery_codes)
-        assert db_request.session.flash.calls == [
-            pretend.call("Burned 7 recovery code(s)", queue="success")
-        ]
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        db_request.session.flash.assert_called_once_with(
+            "Burned 7 recovery code(s)", queue="success"
+        )
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert result.status_code == 303
         assert result.location == "/foobar"
-        assert user_service._check_ratelimits.calls == []
+        user_service._check_ratelimits.assert_not_called()
 
-    def test_no_recovery_codes_provided(self, db_request, monkeypatch, user_service):
+    def test_no_recovery_codes_provided(self, db_request, user_service, mocker):
         user = UserFactory.create()
         user_service.generate_recovery_codes(user.id)
 
         db_request.POST["to_burn"] = ""
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
 
         assert all(not code.burned for code in user.recovery_codes)
 
         result = views.user_burn_recovery_codes(user, db_request)
 
         assert all(not code.burned for code in user.recovery_codes)
-        assert db_request.session.flash.calls == [
-            pretend.call("No recovery codes provided", queue="error")
-        ]
-        assert db_request.route_path.calls == [
-            pretend.call("admin.user.detail", username=user.username)
-        ]
+        db_request.session.flash.assert_called_once_with(
+            "No recovery codes provided", queue="error"
+        )
+        db_request.route_path.assert_called_once_with(
+            "admin.user.detail", username=user.username
+        )
         assert result.status_code == 303
         assert result.location == "/foobar"
 
 
 class TestUserEmailDomainCheck:
-    def test_user_email_domain_check(self, db_request):
+    def test_user_email_domain_check(self, db_request, mocker):
         user = UserFactory.create(with_verified_primary_email=True)
         db_request.POST["email_address"] = user.primary_email.email
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
 
         result = views.user_email_domain_check(user, db_request)
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/foobar"
-        assert db_request.session.flash.calls == [
-            pretend.call(
-                f"Domain status check for '{user.primary_email.domain}' completed",
-                queue="success",
-            )
-        ]
+        db_request.session.flash.assert_called_once_with(
+            f"Domain status check for '{user.primary_email.domain}' completed",
+            queue="success",
+        )
         assert user.primary_email.domain_last_checked is not None
         assert user.primary_email.domain_last_status == ["active"]
 
 
 class TestUserEmailDelete:
-    def test_user_email_delete(self, db_request):
+    def test_user_email_delete(self, db_request, mocker):
         user = UserFactory.create(with_verified_primary_email=True)
         email = EmailFactory.create(user=user, primary=False, verified=False)
 
         db_request.POST["email_address"] = email.email
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
 
         result = views.user_email_delete(user, db_request)
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/foobar"
-        assert db_request.session.flash.calls == [
-            pretend.call(f"Email address '{email.email}' deleted", queue="success")
-        ]
+        db_request.session.flash.assert_called_once_with(
+            f"Email address '{email.email}' deleted", queue="success"
+        )
         assert email.email not in user.emails
 
-    def test_user_email_delete_not_found(self, db_request):
+    def test_user_email_delete_not_found(self, db_request, mocker):
         user = UserFactory.create(with_verified_primary_email=True)
 
         db_request.POST["email_address"] = "something@nonexistent.com"
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
 
         result = views.user_email_delete(user, db_request)
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/foobar"
-        assert db_request.session.flash.calls == [
-            pretend.call("Email not found", queue="error")
-        ]
+        db_request.session.flash.assert_called_once_with(
+            "Email not found", queue="error"
+        )
 
 
 class TestUserQuarantineProjects:
-    def test_quarantines_user_projects(self, db_request):
+    def test_quarantines_user_projects(self, db_request, mocker):
         user = UserFactory.create()
         project1 = ProjectFactory.create()
         project2 = ProjectFactory.create()
@@ -2169,26 +2351,25 @@ class TestUserQuarantineProjects:
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
         db_request.user = UserFactory.create()
 
         result = views.user_quarantine_projects(user, db_request)
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/foobar"
-        assert db_request.session.flash.calls == [
-            pretend.call(
-                f"Quarantined 2 project(s) for user {user.username!r}",
-                queue="success",
-            )
-        ]
+        db_request.session.flash.assert_called_once_with(
+            f"Quarantined 2 project(s) for user {user.username!r}", queue="success"
+        )
         assert project1.lifecycle_status == "quarantine-enter"
         assert project2.lifecycle_status == "quarantine-enter"
 
-    def test_quarantines_user_projects_skips_already_quarantined(self, db_request):
+    def test_quarantines_user_projects_skips_already_quarantined(
+        self, db_request, mocker
+    ):
         user = UserFactory.create()
         project1 = ProjectFactory.create(lifecycle_status="quarantine-enter")
         project2 = ProjectFactory.create()
@@ -2197,26 +2378,25 @@ class TestUserQuarantineProjects:
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
         db_request.user = UserFactory.create()
 
         result = views.user_quarantine_projects(user, db_request)
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/foobar"
-        assert db_request.session.flash.calls == [
-            pretend.call(
-                f"Quarantined 1 project(s) for user {user.username!r}",
-                queue="success",
-            )
-        ]
+        db_request.session.flash.assert_called_once_with(
+            f"Quarantined 1 project(s) for user {user.username!r}", queue="success"
+        )
         assert project1.lifecycle_status == "quarantine-enter"
         assert project2.lifecycle_status == "quarantine-enter"
 
-    def test_quarantines_user_projects_no_projects_to_quarantine(self, db_request):
+    def test_quarantines_user_projects_no_projects_to_quarantine(
+        self, db_request, mocker
+    ):
         user = UserFactory.create()
         project1 = ProjectFactory.create(lifecycle_status="quarantine-enter")
         project2 = ProjectFactory.create(lifecycle_status="quarantine-enter")
@@ -2225,47 +2405,77 @@ class TestUserQuarantineProjects:
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
         db_request.user = UserFactory.create()
 
         result = views.user_quarantine_projects(user, db_request)
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/foobar"
-        assert db_request.session.flash.calls == [
-            pretend.call(
-                f"No projects needed quarantining for user {user.username!r}",
-                queue="info",
-            )
-        ]
+        db_request.session.flash.assert_called_once_with(
+            f"No projects needed quarantining for user {user.username!r}", queue="info"
+        )
 
-    def test_quarantine_user_projects_bad_confirm(self, db_request):
+    def test_quarantine_user_projects_names_superuser_blocked_projects(
+        self, db_request, mocker
+    ):
+        user = UserFactory.create()
+        superuser = UserFactory.create(is_superuser=True)
+        blocked_b = ProjectFactory.create(name="blocked-b")
+        blocked_a = ProjectFactory.create(name="blocked-a")
+        allowed = ProjectFactory.create()
+        for project in (blocked_b, blocked_a, allowed):
+            RoleFactory(project=project, user=user, role_name="Owner")
+        for project in (blocked_b, blocked_a):
+            RoleFactory(project=project, user=superuser, role_name="Maintainer")
+
+        db_request.params = {"username": user.username}
+        mocker.patch.object(
+            db_request, "has_permission", autospec=True, return_value=False
+        )
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
+        )
+        mocker.spy(db_request.session, "flash")
+
+        result = views.user_quarantine_projects(user, db_request)
+
+        assert isinstance(result, HTTPSeeOther)
+        db_request.session.flash.assert_called_once_with(
+            "Projects with a superuser collaborator: blocked-a, blocked-b. "
+            "Only an administrator can quarantine them.",
+            queue="error",
+        )
+        assert allowed.lifecycle_status is None
+        assert not superuser.is_frozen
+
+    def test_quarantine_user_projects_bad_confirm(self, db_request, mocker):
         user = UserFactory.create()
         project = ProjectFactory.create()
         RoleFactory(project=project, user=user, role_name="Owner")
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": "wrong"}
-        db_request.route_path = pretend.call_recorder(lambda a, **k: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
 
         result = views.user_quarantine_projects(user, db_request)
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/foobar"
-        assert db_request.session.flash.calls == [
-            pretend.call("Wrong confirmation input", queue="error")
-        ]
+        db_request.session.flash.assert_called_once_with(
+            "Wrong confirmation input", queue="error"
+        )
         assert project.lifecycle_status is None
 
 
 class TestUserClearQuarantineProjects:
-    def test_clears_quarantine_user_projects(self, db_request):
+    def test_clears_quarantine_user_projects(self, db_request, mocker):
         user = UserFactory.create()
         project1 = ProjectFactory.create(lifecycle_status="quarantine-enter")
         project2 = ProjectFactory.create(lifecycle_status="quarantine-enter")
@@ -2274,26 +2484,26 @@ class TestUserClearQuarantineProjects:
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
         db_request.user = UserFactory.create()
 
         result = views.user_clear_quarantine_projects(user, db_request)
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/foobar"
-        assert db_request.session.flash.calls == [
-            pretend.call(
-                f"Cleared quarantine for 2 project(s) for {user.username!r}",
-                queue="success",
-            )
-        ]
+        db_request.session.flash.assert_called_once_with(
+            f"Cleared quarantine for 2 project(s) for {user.username!r}",
+            queue="success",
+        )
         assert project1.lifecycle_status == "quarantine-exit"
         assert project2.lifecycle_status == "quarantine-exit"
 
-    def test_clears_quarantine_user_projects_skips_non_quarantined(self, db_request):
+    def test_clears_quarantine_user_projects_skips_non_quarantined(
+        self, db_request, mocker
+    ):
         user = UserFactory.create()
         project1 = ProjectFactory.create()  # Not quarantined
         project2 = ProjectFactory.create(lifecycle_status="quarantine-enter")
@@ -2302,26 +2512,26 @@ class TestUserClearQuarantineProjects:
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
         db_request.user = UserFactory.create()
 
         result = views.user_clear_quarantine_projects(user, db_request)
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/foobar"
-        assert db_request.session.flash.calls == [
-            pretend.call(
-                f"Cleared quarantine for 1 project(s) for {user.username!r}",
-                queue="success",
-            )
-        ]
+        db_request.session.flash.assert_called_once_with(
+            f"Cleared quarantine for 1 project(s) for {user.username!r}",
+            queue="success",
+        )
         assert project1.lifecycle_status is None
         assert project2.lifecycle_status == "quarantine-exit"
 
-    def test_clears_quarantine_user_projects_no_quarantined_projects(self, db_request):
+    def test_clears_quarantine_user_projects_no_quarantined_projects(
+        self, db_request, mocker
+    ):
         user = UserFactory.create()
         project1 = ProjectFactory.create()
         project2 = ProjectFactory.create()
@@ -2330,40 +2540,37 @@ class TestUserClearQuarantineProjects:
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": user.username}
-        db_request.route_path = pretend.call_recorder(lambda *a, **kw: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
         db_request.user = UserFactory.create()
 
         result = views.user_clear_quarantine_projects(user, db_request)
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/foobar"
-        assert db_request.session.flash.calls == [
-            pretend.call(
-                f"No quarantined projects found for user {user.username!r}",
-                queue="info",
-            )
-        ]
+        db_request.session.flash.assert_called_once_with(
+            f"No quarantined projects found for user {user.username!r}", queue="info"
+        )
 
-    def test_clear_quarantine_user_projects_bad_confirm(self, db_request):
+    def test_clear_quarantine_user_projects_bad_confirm(self, db_request, mocker):
         user = UserFactory.create()
         project = ProjectFactory.create(lifecycle_status="quarantine-enter")
         RoleFactory(project=project, user=user, role_name="Owner")
 
         db_request.matchdict["username"] = str(user.username)
         db_request.params = {"username": "wrong"}
-        db_request.route_path = pretend.call_recorder(lambda a, **k: "/foobar")
-        db_request.session = pretend.stub(
-            flash=pretend.call_recorder(lambda *a, **kw: None)
+        mocker.patch.object(
+            db_request, "route_path", autospec=True, return_value="/foobar"
         )
+        mocker.spy(db_request.session, "flash")
 
         result = views.user_clear_quarantine_projects(user, db_request)
 
         assert isinstance(result, HTTPSeeOther)
         assert result.headers["Location"] == "/foobar"
-        assert db_request.session.flash.calls == [
-            pretend.call("Wrong confirmation input", queue="error")
-        ]
+        db_request.session.flash.assert_called_once_with(
+            "Wrong confirmation input", queue="error"
+        )
         assert project.lifecycle_status == "quarantine-enter"

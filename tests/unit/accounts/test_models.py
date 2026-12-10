@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import datetime
+import datetime as dt
 import uuid
 
 import psycopg
@@ -115,12 +115,12 @@ class TestUser:
         legacy_event = DBUserEventFactory(
             source=user,
             tag="wu",
-            time=datetime.datetime.now() - datetime.timedelta(days=1),
+            time=dt.datetime.now() - dt.timedelta(days=1),
         )
         stale_event = DBUserEventFactory(
             source=user,
             tag="bar",
-            time=datetime.datetime.now() - datetime.timedelta(days=91),
+            time=dt.datetime.now() - dt.timedelta(days=91),
         )
 
         assert user.events.all() == [recent_event, legacy_event, stale_event]
@@ -134,12 +134,20 @@ class TestUser:
         user = DBUserFactory.create(is_superuser=True)
         assert user.can_reset_password is False
 
+    def test_security_prohibit_password_reset(self, db_session):
+        user = DBUserFactory.create(is_security=True)
+        assert user.can_reset_password is False
+
     def test_moderator_prohibit_password_reset(self, db_session):
         user = DBUserFactory.create(is_moderator=True)
         assert user.can_reset_password is False
 
     def test_psf_staff_prohibit_password_reset(self, db_session):
         user = DBUserFactory.create(is_psf_staff=True)
+        assert user.can_reset_password is False
+
+    def test_org_application_reviewer_prohibit_password_reset(self, db_session):
+        user = DBUserFactory.create(is_org_application_reviewer=True)
         assert user.can_reset_password is False
 
     def test_flag_prohibit_password_reset(self, db_session):
@@ -153,7 +161,7 @@ class TestUser:
     def test_has_burned_recovery_codes(self, db_session):
         user = DBUserFactory.create()
         user.recovery_codes.append(
-            RecoveryCode(user_id=user.id, code="hiya", burned=datetime.datetime.now())
+            RecoveryCode(user_id=user.id, code="hiya", burned=dt.datetime.now())
         )
         db_session.flush()
         assert user.has_burned_recovery_codes is True
@@ -169,6 +177,7 @@ class TestUser:
                 "Allow",
                 "group:admins",
                 (
+                    Permissions.AdminProjectsQuarantine,
                     Permissions.AdminProjectsWrite,
                     Permissions.AdminUsersRead,
                     Permissions.AdminUsersWrite,
@@ -184,6 +193,7 @@ class TestUser:
                 "Allow",
                 "group:support",
                 (
+                    Permissions.AdminProjectsQuarantine,
                     Permissions.AdminUsersRead,
                     Permissions.AdminUsersEmailWrite,
                     Permissions.AdminUsersAccountRecoveryWrite,
@@ -195,6 +205,11 @@ class TestUser:
                 "Allow",
                 "group:moderators",
                 (Permissions.AdminUsersRead, Permissions.AdminDashboardSidebarRead),
+            ),
+            (
+                "Allow",
+                "group:security",
+                (Permissions.AdminProjectsQuarantine, Permissions.AdminUsersRead),
             ),
         ]
 
@@ -286,6 +301,72 @@ class TestUser:
         assert set(principals_for(user)) == set(expected)
 
     @pytest.mark.parametrize(
+        ("is_org_application_reviewer", "is_superuser", "expected"),
+        [
+            (False, False, []),
+            (True, False, ["group:org_application_reviewers"]),
+            (
+                False,
+                True,
+                [
+                    "group:admins",
+                    "group:moderators",
+                    "group:observers",
+                    "group:psf_staff",
+                ],
+            ),
+            (
+                True,
+                True,
+                [
+                    "group:admins",
+                    "group:moderators",
+                    "group:observers",
+                    "group:psf_staff",
+                    "group:org_application_reviewers",
+                ],
+            ),
+        ],
+    )
+    def test_principals_org_application_reviewer(
+        self, is_org_application_reviewer, is_superuser, expected
+    ):
+        user = User(
+            id=uuid.uuid4(),
+            is_org_application_reviewer=is_org_application_reviewer,
+            is_superuser=is_superuser,
+        )
+
+        expected = [*expected[:], f"user:{user.id}", Authenticated]
+
+        assert set(principals_for(user)) == set(expected)
+
+    @pytest.mark.parametrize(
+        ("is_security", "is_superuser", "expected"),
+        [
+            (False, False, []),
+            (True, False, ["group:security"]),
+            (
+                True,
+                True,
+                [
+                    "group:admins",
+                    "group:moderators",
+                    "group:observers",
+                    "group:psf_staff",
+                    "group:security",
+                ],
+            ),
+        ],
+    )
+    def test_principals_security(self, is_security, is_superuser, expected):
+        user = User(id=uuid.uuid4(), is_security=is_security, is_superuser=is_superuser)
+
+        expected = [*expected[:], f"user:{user.id}", Authenticated]
+
+        assert set(principals_for(user)) == set(expected)
+
+    @pytest.mark.parametrize(
         ("has_totp", "count_webauthn", "expected"),
         [
             (False, 0, False),
@@ -327,13 +408,13 @@ class TestUser:
     def test_account_associations_is_ordered_by_created_desc(self, db_session):
         user = DBUserFactory.create()
         assoc1 = DBAccountAssociationFactory.create(
-            user=user, created=datetime.datetime(2020, 1, 1)
+            user=user, created=dt.datetime(2020, 1, 1)
         )
         assoc2 = DBAccountAssociationFactory.create(
-            user=user, created=datetime.datetime(2021, 1, 1)
+            user=user, created=dt.datetime(2021, 1, 1)
         )
         assoc3 = DBAccountAssociationFactory.create(
-            user=user, created=datetime.datetime(2022, 1, 1)
+            user=user, created=dt.datetime(2022, 1, 1)
         )
 
         assert user.account_associations == [assoc3, assoc2, assoc1]
